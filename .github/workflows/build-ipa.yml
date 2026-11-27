@@ -45,6 +45,9 @@ jobs:
           { printf '%s\n' "source '$GITHUB_WORKSPACE/.local-specs'" "source 'https://cdn.cocoapods.org/'"; cat ios/Podfile; } > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
           head -3 ios/Podfile
 
+      - name: Allow onnxruntime-c download (broken upstream cert)
+        run: echo "insecure" >> ~/.curlrc
+
       - name: Install Pods
         working-directory: ios
         run: |
