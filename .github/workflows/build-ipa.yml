@@ -30,6 +30,11 @@ jobs:
             cp ios/Config/Env.xcconfig.example ios/Config/Env.xcconfig
           fi
 
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2.3'
+
       - name: Install Pods
         working-directory: ios
         run: |
