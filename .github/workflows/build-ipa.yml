@@ -50,9 +50,6 @@ jobs:
       - name: Allow onnxruntime-c download (broken upstream cert)
         run: echo "insecure" >> ~/.curlrc
 
-      - name: Force re-resolution (use local onnxruntime-c spec)
-        run: rm -f ios/Podfile.lock
-
       - name: Install Pods
         working-directory: ios
         run: |
