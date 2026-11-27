@@ -46,6 +46,8 @@ jobs:
           cd .local-specs && git init -q && git config user.email "ci@example.com" && git config user.name "ci" && git add -A && git commit -qm "onnxruntime-c spec with mirrored archive" && cd ..
           { printf '%s\n' "source '$GITHUB_WORKSPACE/.local-specs'" "source 'https://cdn.cocoapods.org/'"; cat ios/Podfile; } > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
           head -3 ios/Podfile
+          awk -v q="\047" '/^target .PocketPal. do/ && !done {print; printf "  pod %sonnxruntime-c%s, :podspec => %s../.local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json%s\n", q, q, q, q; done=1; next} {print}' ios/Podfile > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
+          grep -n "onnxruntime-c" ios/Podfile
 
       - name: Allow onnxruntime-c download (broken upstream cert)
         run: echo "insecure" >> ~/.curlrc
