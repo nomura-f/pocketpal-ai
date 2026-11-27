@@ -35,12 +35,15 @@ jobs:
         with:
           ruby-version: '3.2.3'
 
-      - name: Mirror onnxruntime-c archive
+      - name: Local spec repo for onnxruntime-c
         run: |
-          grep -rl "download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip" . --exclude-dir=.git | while read -r f; do
-            sed -i '' "s|https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip|https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip|g" "$f"
-            echo "patched: $f"
-          done
+          mkdir -p .local-specs/onnxruntime-c/1.24.3
+          curl -sL "https://raw.githubusercontent.com/CocoaPods/Specs/master/Specs/3/a/a/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json" -o .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json
+          sed -i '' "s|https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip|https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip|g" .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json
+          grep -q "deps-onnxruntime-c-1.24.3" .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json && echo "spec patched OK"
+          cd .local-specs && git init -q && git config user.email "ci@example.com" && git config user.name "ci" && git add -A && git commit -qm "onnxruntime-c spec with mirrored archive" && cd ..
+          { printf '%s\n' "source '$GITHUB_WORKSPACE/.local-specs'" "source 'https://cdn.cocoapods.org/'"; cat ios/Podfile; } > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
+          head -3 ios/Podfile
 
       - name: Install Pods
         working-directory: ios
