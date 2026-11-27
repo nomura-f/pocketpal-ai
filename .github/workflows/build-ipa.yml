@@ -35,6 +35,13 @@ jobs:
         with:
           ruby-version: '3.2.3'
 
+      - name: Mirror onnxruntime-c archive
+        run: |
+          grep -rl "download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip" . --exclude-dir=.git | while read -r f; do
+            sed -i '' "s|https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip|https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip|g" "$f"
+            echo "patched: $f"
+          done
+
       - name: Install Pods
         working-directory: ios
         run: |
