@@ -1,0 +1,59 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out v1.24.0
+        uses: actions/checkout@v4
+        with:
+          ref: v1.24.0
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0'
+
+      - name: Install Yarn 1
+        run: npm install -g yarn@1.22.22
+
+      - name: Install JS dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Prepare iOS config
+        run: |
+          if [ ! -f ios/Config/Env.xcconfig ] && [ -f ios/Config/Env.xcconfig.example ]; then
+            cp ios/Config/Env.xcconfig.example ios/Config/Env.xcconfig
+          fi
+
+      - name: Install Pods
+        working-directory: ios
+        run: |
+          if [ -f ../Gemfile ] || [ -f Gemfile ]; then
+            bundle install
+            bundle exec pod install
+          else
+            pod install
+          fi
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild -workspace ios/PocketPal.xcworkspace -scheme PocketPal -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build-dd" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" build
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find "$PWD/build-dd/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App: $APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r PocketPal-unsigned.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketPal-unsigned-ipa
+          path: PocketPal-unsigned.ipa
