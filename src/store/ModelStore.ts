@@ -2680,6 +2680,71 @@ class ModelStore {
     await this.releaseContext(true); // Clear active model for manual release
   };
 
+  /**
+   * Re-initialize the active model's context with `params` for this load
+   * only, leaving the persisted contextInitParams untouched: the override
+   * is swapped in just for the release + init and the saved params object
+   * is restored afterwards, even if the init fails. The swap window is a
+   * single release + init; only a process kill inside that window could
+   * leave the override as the persisted value, where it would surface as
+   * the Settings value on the next launch rather than corrupting state.
+   * A failed override init is retried once with the saved params so the
+   * app is not stranded without a context. Returns true when the context
+   * now runs with `params`.
+   *
+   * Callers must not call this while a generation is in flight
+   * (isGenerationBusy): the release would abort it.
+   */
+  reinitializeContextWithParams = async (
+    model: Model,
+    params: ContextInitParams,
+  ): Promise<boolean> => {
+    if (
+      this.benchmarkActive ||
+      this.activeModelId !== model.id ||
+      !this.context
+    ) {
+      return false;
+    }
+
+    const savedParams = this.contextInitParams;
+    try {
+      runInAction(() => {
+        this.contextInitParams = params;
+      });
+      await this.releaseContext();
+      try {
+        const ctx = await this.initContext(model);
+        if (ctx && this.activeModelId === model.id && this.context) {
+          return true;
+        }
+        console.warn(
+          '[ModelStore] Re-init with override params produced no context; restoring saved params',
+        );
+      } catch (error) {
+        console.warn(
+          '[ModelStore] Re-init with override params failed; restoring saved params:',
+          error,
+        );
+      }
+      // Recovery: one attempt with the saved params so a failed override
+      // does not strand the app without a context.
+      runInAction(() => {
+        this.contextInitParams = savedParams;
+      });
+      try {
+        await this.initContext(model);
+      } catch (error) {
+        console.warn('[ModelStore] Recovery re-init failed:', error);
+      }
+      return false;
+    } finally {
+      runInAction(() => {
+        this.contextInitParams = savedParams;
+      });
+    }
+  };
+
   get activeModel(): Model | undefined {
     // Look in local models first, then remote models
     return (

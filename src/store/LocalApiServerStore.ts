@@ -17,6 +17,7 @@ import {isPlusUnlocked} from '../services/plus/gate';
 import NativeBackgroundAudio from '../specs/NativeBackgroundAudio';
 import NativeHardwareInfo from '../specs/NativeHardwareInfo';
 import {modelStore} from './ModelStore';
+import type {ContextInitParams} from '../utils/types';
 
 const KEYCHAIN_SERVICE = 'local_api_server_key';
 const LOOPBACK_HOST = '127.0.0.1';
@@ -41,6 +42,17 @@ export type LocalApiServerError =
 type Listener = ReturnType<typeof TcpSocket.createServer>;
 
 type KeyRead = {kind: 'found'; key: string} | {kind: 'none'} | {kind: 'error'};
+
+/**
+ * Record of a background CPU switch: the model whose context was
+ * re-initialized CPU-only when the app was backgrounded, and the exact
+ * context params that were in effect before the switch, kept in memory
+ * only (never persisted) so the foreground restore replays them verbatim.
+ */
+type CpuBackgroundSwitch = {
+  modelId: string;
+  foregroundParams: ContextInitParams;
+};
 
 export const isValidLocalApiPort = (port: number) =>
   Number.isInteger(port) &&
@@ -111,6 +123,8 @@ class LocalApiServerStore {
   private apiKey: string | undefined = undefined;
   private epoch = 0;
   private wentToBackground = false;
+  private cpuBackgroundSwitch: CpuBackgroundSwitch | undefined = undefined;
+  private contextSwitchInFlight = false;
   private listener: Listener | undefined = undefined;
   private readonly openConnections = new Set<OpenConnection>();
   private activeRequests = 0;
@@ -121,6 +135,8 @@ class LocalApiServerStore {
       | 'apiKey'
       | 'epoch'
       | 'wentToBackground'
+      | 'cpuBackgroundSwitch'
+      | 'contextSwitchInFlight'
       | 'listener'
       | 'openConnections'
       | 'activeRequests'
@@ -128,6 +144,8 @@ class LocalApiServerStore {
       apiKey: false,
       epoch: false,
       wentToBackground: false,
+      cpuBackgroundSwitch: false,
+      contextSwitchInFlight: false,
       listener: false,
       openConnections: false,
       activeRequests: false,
@@ -374,6 +392,7 @@ class LocalApiServerStore {
   private handleAppStateChange = async (state: AppStateStatus) => {
     if (Platform.OS === 'ios' && state === 'background') {
       this.wentToBackground = true;
+      this.switchContextToCpuForBackground();
       return;
     }
     if (state !== 'active') {
@@ -381,6 +400,7 @@ class LocalApiServerStore {
     }
     if (Platform.OS === 'ios' && this.wentToBackground) {
       this.wentToBackground = false;
+      this.restoreContextAfterBackground();
       if (this.enabled) {
         this.stop();
         this.start();
@@ -399,6 +419,176 @@ class LocalApiServerStore {
       runInAction(() => {
         this.lanAddress = lanAddress;
       });
+    }
+  };
+
+  /**
+   * iOS refuses Metal work from a backgrounded app, so a GPU context
+   * cannot answer API requests once the app leaves the foreground (the
+   * completion dies inside llama.rn). When the server is serving a local
+   * GPU context, re-initialize that context CPU-only on backgrounding —
+   * the same devices / n_gpu_layers pairing the Settings device picker
+   * writes for its CPU option — and remember the foreground params for
+   * the restore on return. Every gate is a skip, never a queue: if
+   * anything is in flight or another mechanism owns the transition, the
+   * context is left exactly as it is.
+   */
+  private switchContextToCpuForBackground = async (): Promise<void> => {
+    if (this.cpuBackgroundSwitch || this.contextSwitchInFlight) {
+      return;
+    }
+    // The server must be the reason to keep the context alive at all.
+    if (this.status !== 'running' || this.activeRequests > 0) {
+      return;
+    }
+    // Auto-release owns the background transition when it is enabled.
+    if (modelStore.isAutoReleaseEnabled) {
+      return;
+    }
+    // Never interrupt a generation or race a load already under way.
+    if (
+      modelStore.isGenerationBusy ||
+      modelStore.isContextLoading ||
+      modelStore.benchmarkActive
+    ) {
+      return;
+    }
+    const model = modelStore.activeModel;
+    const foregroundParams = modelStore.activeContextSettings;
+    if (!model || !foregroundParams || !modelStore.context) {
+      return;
+    }
+    // Local models only: a remote engine has no native context to switch.
+    if (!(modelStore.engine instanceof LocalCompletionEngine)) {
+      return;
+    }
+    if ((foregroundParams.n_gpu_layers ?? 0) <= 0) {
+      return;
+    }
+    // Multimodal contexts stay untouched: re-initializing one can raise
+    // the memory/capability alert, which nobody can answer in the
+    // background, and its vision path has its own GPU switch.
+    if (modelStore.isMultimodalActive) {
+      return;
+    }
+    if (model.supportsMultimodal && model.defaultProjectionModel) {
+      const projection = modelStore.models.find(
+        m => m.id === model.defaultProjectionModel,
+      );
+      if (projection?.isDownloaded) {
+        return;
+      }
+    }
+
+    const cpuParams: ContextInitParams = {
+      ...foregroundParams,
+      devices: ['CPU'],
+      n_gpu_layers: 0,
+      spec_draft_n_gpu_layers: 0,
+    };
+
+    this.contextSwitchInFlight = true;
+    try {
+      console.log(
+        '[LocalApiServerStore] Switching context to CPU for background serving',
+      );
+      const switched = await modelStore.reinitializeContextWithParams(
+        model,
+        cpuParams,
+      );
+      if (!switched) {
+        console.warn(
+          '[LocalApiServerStore] Background CPU switch failed; context left as-is',
+        );
+        return;
+      }
+      this.cpuBackgroundSwitch = {
+        modelId: model.id,
+        foregroundParams: {
+          ...foregroundParams,
+          devices: foregroundParams.devices?.slice(),
+        },
+      };
+    } catch (error) {
+      console.warn(
+        '[LocalApiServerStore] Background CPU switch failed:',
+        error,
+      );
+    } finally {
+      this.contextSwitchInFlight = false;
+    }
+    // The app may have been foregrounded again while the switch ran;
+    // converge instead of leaving a CPU context in the foreground.
+    if (modelStore.appState === 'active') {
+      this.restoreContextAfterBackground();
+    }
+  };
+
+  /**
+   * Undo a background CPU switch: re-initialize the same model with the
+   * exact params saved when the app was backgrounded. The saved record
+   * is dropped when the model was unloaded or changed meanwhile, and is
+   * kept when a generation is still in flight so a later foregrounding
+   * can retry — a restore never aborts a completion.
+   */
+  private restoreContextAfterBackground = async (): Promise<void> => {
+    const pending = this.cpuBackgroundSwitch;
+    if (!pending || this.contextSwitchInFlight) {
+      return;
+    }
+    this.contextSwitchInFlight = true;
+    try {
+      // A generation may still be running on the CPU context (an API
+      // request that outlived the backgrounding). Wait for it, bounded,
+      // rather than aborting it; if the app leaves again meanwhile, the
+      // record stays and the next foregrounding retries.
+      let waitedMs = 0;
+      while (modelStore.isGenerationBusy && waitedMs < 30000) {
+        if (modelStore.appState === 'background') {
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        waitedMs += 2000;
+      }
+      if (modelStore.isGenerationBusy || modelStore.isContextLoading) {
+        console.log(
+          '[LocalApiServerStore] GPU context restore deferred: generation or load in flight',
+        );
+        return;
+      }
+      const model = modelStore.activeModel;
+      if (!model || model.id !== pending.modelId || !modelStore.context) {
+        console.log(
+          '[LocalApiServerStore] Background CPU switch: model changed or unloaded; dropping restore',
+        );
+        this.cpuBackgroundSwitch = undefined;
+        return;
+      }
+      if ((modelStore.activeContextSettings?.n_gpu_layers ?? 0) > 0) {
+        // Already back on GPU params, e.g. the user reloaded manually.
+        this.cpuBackgroundSwitch = undefined;
+        return;
+      }
+      console.log(
+        '[LocalApiServerStore] Restoring GPU context after background CPU switch',
+      );
+      const restored = await modelStore.reinitializeContextWithParams(
+        model,
+        pending.foregroundParams,
+      );
+      this.cpuBackgroundSwitch = undefined;
+      if (!restored) {
+        console.warn('[LocalApiServerStore] GPU context restore failed');
+      }
+    } catch (error) {
+      console.warn('[LocalApiServerStore] GPU context restore failed:', error);
+    } finally {
+      this.contextSwitchInFlight = false;
+    }
+    // The app may have been backgrounded again while the restore ran;
+    // converge instead of leaving a GPU context in the background.
+    if (!this.cpuBackgroundSwitch && modelStore.appState === 'background') {
+      this.switchContextToCpuForBackground();
     }
   };
 }
