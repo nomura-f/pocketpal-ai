@@ -11,7 +11,7 @@ jobs:
       - name: Check out v1.24.0
         uses: actions/checkout@v4
         with:
-          ref: 2ce34e307b872903567b1a6d3dba48061913555a
+          ref: bg-keepalive
 
       - name: Set up Node
         uses: actions/setup-node@v4
