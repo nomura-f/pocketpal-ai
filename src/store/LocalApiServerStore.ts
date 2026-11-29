@@ -14,6 +14,7 @@ import {
   OpenConnection,
 } from '../services/localApiServer';
 import {isPlusUnlocked} from '../services/plus/gate';
+import NativeBackgroundAudio from '../specs/NativeBackgroundAudio';
 import NativeHardwareInfo from '../specs/NativeHardwareInfo';
 import {modelStore} from './ModelStore';
 
@@ -66,6 +67,30 @@ const usableAddress = (address: string | null) => {
     first === 127 ||
     (first === 169 && second === 254);
   return unusable ? undefined : address;
+};
+
+/**
+ * iOS suspends the process shortly after the app enters the background,
+ * which kills the listener. The native module loops silent audio under
+ * the `audio` background mode so the process (and this server) stays
+ * alive. Best effort only: a failure here must never break the server.
+ */
+const setBackgroundAudioKeepAlive = (on: boolean): void => {
+  if (Platform.OS !== 'ios' || !NativeBackgroundAudio) {
+    return;
+  }
+  try {
+    if (on) {
+      NativeBackgroundAudio.activate();
+    } else {
+      NativeBackgroundAudio.deactivate();
+    }
+  } catch (error) {
+    console.warn(
+      '[LocalApiServerStore] background audio keep-alive failed:',
+      error,
+    );
+  }
 };
 
 /**
@@ -234,6 +259,7 @@ class LocalApiServerStore {
   stop(): void {
     this.epoch += 1;
     this.status = 'stopped';
+    setBackgroundAudioKeepAlive(false);
     this.apiKey = undefined;
     const listener = this.listener;
     this.listener = undefined;
@@ -256,6 +282,7 @@ class LocalApiServerStore {
       runInAction(() => {
         this.status = 'running';
       });
+      setBackgroundAudioKeepAlive(true);
     });
     listener.on('error', (error: Error | string) =>
       this.fail(epoch, toListenError(error)),
@@ -283,6 +310,7 @@ class LocalApiServerStore {
       this.status = 'failed';
       this.lastError = error;
       this.listener = undefined;
+      setBackgroundAudioKeepAlive(false);
     });
   }
 
