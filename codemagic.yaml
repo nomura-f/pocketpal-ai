@@ -1,0 +1,167 @@
+# PocketPal (bg-keepalive) — unsigned IPA build on Codemagic
+#
+# Mirror of the proven GitHub Actions workflow (.github/workflows/build-ipa.yml
+# in nomura-f/pocketpal-ai). Produces the SAME unsigned IPA that SideStore
+# installs; no Apple ID, certificates, or secrets are involved.
+#
+# Placement: this file must sit at the ROOT of the `bg-keepalive` branch —
+# Codemagic reads codemagic.yaml from the branch being built, and a build is
+# started manually from the Codemagic UI by picking that branch + this
+# workflow. Nothing is signed: xcodebuild runs with signing disabled and the
+# .app is zipped into an IPA by hand, exactly like the Actions version.
+#
+# Differences from the Actions version are marked with [CM] comments.
+
+workflows:
+  pocketpal-unsigned-ipa:
+    name: PocketPal unsigned IPA (bg-keepalive)
+    # Free tier: 500 macOS M2 minutes/month on a personal account.
+    instance_type: mac_mini_m2
+    # Actions used timeout-minutes: 90 (the successful run took ~23 min).
+    max_build_duration: 90
+    environment:
+      # [CM] Actions picked the newest /Applications/Xcode_26*.app on a
+      # macos-15 runner (which was Xcode 26.3). Codemagic selects a whole
+      # machine image by Xcode version instead: the 26.3 image ships
+      # Xcode 26.3 (17C529) on macOS 26.3 — an exact match, no xcode-select
+      # step needed.
+      xcode: 26.3
+      # Actions pinned Node 22.21.0 via setup-node. Codemagic's 26.3 image
+      # defaults to Node 24.13.1; this pin asks Codemagic for 22.21.0.
+      node: 22.21.0
+      # [CM] UNCERTAIN: Actions pinned Ruby 3.2.3 (setup-ruby). Codemagic
+      # supports a `ruby:` key, but the 26.3 image's default Ruby is 4.0.1
+      # and 3.2.3 availability on this image is not documented. If the build
+      # fails while provisioning Ruby, delete this line and let the Gemfile
+      # path below run on the image default (flagged in the handover notes).
+      ruby: 3.2.3
+      # The 26.3 image ships CocoaPods 1.16.2 as its default.
+      cocoapods: default
+    # Optional auto-trigger — left disabled: builds are started manually
+    # from the Codemagic UI (branch: bg-keepalive, workflow: this one).
+    # triggering:
+    #   events:
+    #     - push
+    #   branch_patterns:
+    #     - pattern: bg-keepalive
+    #       include: true
+    #       source: true
+    scripts:
+      # Actions: actions/setup-node (above) + `npm install -g yarn@1.22.22`.
+      # The Codemagic image preinstalls Yarn 4.9.2, which this project must
+      # NOT use — installing Yarn 1 exactly like Actions is required.
+      - name: Install Yarn 1
+        script: npm install -g yarn@1.22.22
+      - name: Install JS dependencies
+        script: yarn install --frozen-lockfile
+      - name: Prepare iOS config
+        script: |
+          if [ ! -f ios/Config/Env.xcconfig ] && [ -f ios/Config/Env.xcconfig.example ]; then
+            cp ios/Config/Env.xcconfig.example ios/Config/Env.xcconfig
+          fi
+      # Verbatim from Actions (local spec repo whose onnxruntime-c podspec
+      # points at the pocketpal-ai GitHub release mirror, because the
+      # upstream download host has a broken cert / is unreliable).
+      # [CM] Only change: $GITHUB_WORKSPACE -> $CM_BUILD_DIR (Codemagic's
+      # checkout directory). Kept because Codemagic resolves pods through
+      # the same CocoaPods CDN + Podfile, so the same failure would occur.
+      # `set -e` mirrors Actions' fail-fast shell (Codemagic steps do not
+      # stop on intermediate failures by default).
+      - name: Local spec repo for onnxruntime-c
+        script: |
+          set -e
+          mkdir -p .local-specs/onnxruntime-c/1.24.3
+          curl -sL "https://raw.githubusercontent.com/CocoaPods/Specs/master/Specs/3/a/a/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json" -o .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json
+          sed -i '' "s|https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.24.3.zip|https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip|g" .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json
+          grep -q "deps-onnxruntime-c-1.24.3" .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json && echo "spec patched OK"
+          mkdir -p .local-specs/Specs/onnxruntime-c/1.24.3
+          cp .local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json .local-specs/Specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json
+          cd .local-specs && git init -q && git config user.email "ci@example.com" && git config user.name "ci" && git add -A && git commit -qm "onnxruntime-c spec with mirrored archive" && cd ..
+          { printf '%s\n' "source '$CM_BUILD_DIR/.local-specs'" "source 'https://cdn.cocoapods.org/'"; cat ios/Podfile; } > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
+          head -3 ios/Podfile
+          awk -v q="\047" '/^target .PocketPal. do/ && !done {print; printf "  pod %sonnxruntime-c%s, :podspec => %s../.local-specs/onnxruntime-c/1.24.3/onnxruntime-c.podspec.json%s\n", q, q, q, q; done=1; next} {print}' ios/Podfile > ios/Podfile.new && mv ios/Podfile.new ios/Podfile
+          grep -n "onnxruntime-c" ios/Podfile
+      - name: Allow onnxruntime-c download (broken upstream cert)
+        script: echo "insecure" >> ~/.curlrc
+      # Actions ran this with working-directory: ios; Codemagic steps have
+      # no working-directory key, so the script cds itself.
+      - name: Install Pods
+        script: |
+          set -e
+          cd ios
+          if [ -f ../Gemfile ] || [ -f Gemfile ]; then
+            bundle install
+            bundle exec pod install
+          else
+            pod install
+          fi
+      # Same dummy plist the Actions workflow (and upstream CI) writes;
+      # the real Firebase config is not needed to compile and the app is
+      # only used locally via SideStore.
+      - name: Create dummy GoogleService-Info.plist
+        script: |
+          cat > ios/GoogleService-Info.plist << 'EOL'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CLIENT_ID</key>
+            <string>dummy-client-id.apps.googleusercontent.com</string>
+            <key>REVERSED_CLIENT_ID</key>
+            <string>com.googleusercontent.apps.dummy-client-id</string>
+            <key>API_KEY</key>
+            <string>dummy-api-key-for-ci-builds</string>
+            <key>GCM_SENDER_ID</key>
+            <string>000000000000</string>
+            <key>PLIST_VERSION</key>
+            <string>1</string>
+            <key>BUNDLE_ID</key>
+            <string>ai.pocketpal</string>
+            <key>PROJECT_ID</key>
+            <string>dummy-project-for-ci</string>
+            <key>STORAGE_BUCKET</key>
+            <string>dummy-project-for-ci.appspot.com</string>
+            <key>IS_ADS_ENABLED</key>
+            <false/>
+            <key>IS_ANALYTICS_ENABLED</key>
+            <false/>
+            <key>IS_APPINVITE_ENABLED</key>
+            <false/>
+            <key>IS_GCM_ENABLED</key>
+            <true/>
+            <key>IS_SIGNIN_ENABLED</key>
+            <true/>
+            <key>GOOGLE_APP_ID</key>
+            <string>1:000000000000:ios:0000000000000000</string>
+          </dict>
+          </plist>
+          EOL
+          plutil -lint ios/GoogleService-Info.plist
+      # [CM] No Xcode selection step (the machine image IS Xcode 26.3).
+      # Only the Metal toolchain check from Actions is kept: it is a no-op
+      # when the toolchain is already present.
+      - name: Ensure Metal toolchain
+        script: |
+          xcodebuild -version
+          xcrun -sdk iphoneos metal -v || xcodebuild -downloadComponent MetalToolchain
+      # Actions passed NODE_OPTIONS via step env; Codemagic steps have no
+      # per-step env, so it is exported inside the script (same effect —
+      # it only matters for the JS bundling inside this xcodebuild run).
+      - name: Build app (unsigned)
+        script: |
+          set -e
+          export NODE_OPTIONS=--max-old-space-size=8192
+          xcodebuild -workspace ios/PocketPal.xcworkspace -scheme PocketPal -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build-dd" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" build
+      - name: Package IPA
+        script: |
+          set -e
+          APP_PATH=$(find "$PWD/build-dd/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App: $APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r PocketPal-unsigned.ipa Payload
+    # [CM] Actions uploaded an artifact NAMED "PocketPal-unsigned-ipa"
+    # (a zip wrapping the .ipa). Codemagic publishes the file itself as a
+    # downloadable artifact, so the .ipa is fetched directly — same payload.
+    artifacts:
+      - PocketPal-unsigned.ipa
