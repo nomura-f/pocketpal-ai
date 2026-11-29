@@ -17,6 +17,7 @@ import {isPlusUnlocked} from '../services/plus/gate';
 import NativeBackgroundAudio from '../specs/NativeBackgroundAudio';
 import NativeHardwareInfo from '../specs/NativeHardwareInfo';
 import {modelStore} from './ModelStore';
+import {stopQuietly} from '../utils/stopQuietly';
 import type {ContextInitParams} from '../utils/types';
 
 const KEYCHAIN_SERVICE = 'local_api_server_key';
@@ -509,6 +510,13 @@ class LocalApiServerStore {
           devices: foregroundParams.devices?.slice(),
         },
       };
+      // Warm the fresh CPU context so the first background request does
+      // not pay its cold-start cost. Skipped when the app already came
+      // back to the foreground: the restore below re-initializes again
+      // and warms that context instead.
+      if (modelStore.appState !== 'active') {
+        this.warmUpContext();
+      }
     } catch (error) {
       console.warn(
         '[LocalApiServerStore] Background CPU switch failed:',
@@ -580,6 +588,13 @@ class LocalApiServerStore {
       if (!restored) {
         console.warn('[LocalApiServerStore] GPU context restore failed');
       }
+      // Warm the restored GPU context so the first foreground request
+      // does not pay its cold-start cost (a 118 s first completion was
+      // measured after a restore). Foreground only: a warm-up on a GPU
+      // context must never submit Metal work from the background.
+      if (restored && modelStore.appState === 'active') {
+        this.warmUpContext();
+      }
     } catch (error) {
       console.warn('[LocalApiServerStore] GPU context restore failed:', error);
     } finally {
@@ -589,6 +604,53 @@ class LocalApiServerStore {
     // converge instead of leaving a GPU context in the background.
     if (!this.cpuBackgroundSwitch && modelStore.appState === 'background') {
       this.switchContextToCpuForBackground();
+    }
+  };
+
+  /**
+   * Run one throwaway 1-token completion on a context that was just
+   * re-initialized by the background CPU switch or the foreground GPU
+   * restore, so the first real request does not pay the cold-start cost
+   * (Metal shader compilation and friends — a 118 s first completion
+   * was measured after a restore). Same generation path as the API
+   * server's chat completion: a GenerationSlot lease plus the engine's
+   * completion call, with the result discarded.
+   *
+   * Fire-and-forget and fully self-contained: it never waits for the
+   * generation slot (a busy slot means a real generation is already
+   * warming the context), runs only while the server is running, and
+   * swallows every failure, so it can never disturb the AppState
+   * handler or the switch/restore that triggered it.
+   */
+  private warmUpContext = async (): Promise<void> => {
+    try {
+      if (this.status !== 'running') {
+        return;
+      }
+      const lease = modelStore.tryAcquireGeneration();
+      if (!lease) {
+        return;
+      }
+      if (!(lease.engine instanceof LocalCompletionEngine)) {
+        lease.end();
+        return;
+      }
+      const onAbort = () => stopQuietly(() => lease.engine.stopCompletion());
+      try {
+        lease.signal.addEventListener('abort', onAbort, {once: true});
+        await lease.engine.completion({
+          messages: [{role: 'user', content: '1'}],
+          n_predict: 1,
+          enable_thinking: false,
+        });
+      } catch (error) {
+        console.warn('[LocalApiServerStore] Context warm-up failed:', error);
+      } finally {
+        lease.signal.removeEventListener('abort', onAbort);
+        lease.end();
+      }
+    } catch (error) {
+      console.warn('[LocalApiServerStore] Context warm-up failed:', error);
     }
   };
 }
